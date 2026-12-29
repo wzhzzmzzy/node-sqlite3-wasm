@@ -81,7 +81,7 @@ Module.onRuntimeInitialized = () => {
     step: [n, n1],
     column_int64: [n, n2],
     column_double: [n, n2],
-    column_text: [s, n2],
+    column_text: [n, n2],
     column_blob: [n, n2],
     column_type: [n, n2],
     column_name: [s, n2],
@@ -91,7 +91,7 @@ Module.onRuntimeInitialized = () => {
     changes: [n, n1],
     create_function_v2: [n, [n, s, n, n, n, n, n, n, n]],
     value_type: [n, n1],
-    value_text: [s, n1],
+    value_text: [n, n1],
     value_blob: [n, n1],
     value_int64: [n, n1],
     value_double: [n, n1],
@@ -125,11 +125,18 @@ function arrayToHeap(array) {
   return ptr;
 }
 
-function stringToHeap(str) {
-  const size = lengthBytesUTF8(str) + 1;
+function stringToHeap(str, byteLength = lengthBytesUTF8(str)) {
+  const size = byteLength + 1;
   const ptr = _malloc(size);
   stringToUTF8(str, ptr, size);
   return ptr;
+}
+
+function checkedInt64(value) {
+  if (BigInt.asIntN(64, value) !== value) {
+    throw new SQLite3Error("BigInt is outside the signed 64-bit integer range");
+  }
+  return value;
 }
 
 function toNumberOrNot(bigInt) {
@@ -153,7 +160,11 @@ function parseFunctionArguments(argc, argv) {
         arg = sqlite3.value_double(ptr);
         break;
       case SQLITE_TEXT:
-        arg = sqlite3.value_text(ptr);
+        arg = UTF8ToString(
+          sqlite3.value_text(ptr),
+          sqlite3.value_bytes(ptr),
+          true,
+        );
         break;
       case SQLITE_BLOB:
         const p = sqlite3.value_blob(ptr);
@@ -189,11 +200,12 @@ function setFunctionResult(cx, result) {
       }
       break;
     case "bigint":
-      sqlite3.result_int64(cx, result);
+      sqlite3.result_int64(cx, checkedInt64(result));
       break;
     case "string":
-      const tempPtr = stringToHeap(result);
-      sqlite3.result_text(cx, tempPtr, -1, SQLITE_TRANSIENT);
+      const byteLength = lengthBytesUTF8(result);
+      const tempPtr = stringToHeap(result, byteLength);
+      sqlite3.result_text(cx, tempPtr, byteLength, SQLITE_TRANSIENT);
       _free(tempPtr);
       break;
     case "object":
@@ -268,16 +280,15 @@ class Database {
     // void wrappedFunc(sqlite3_context *db, int argc, sqlite3_value **argv)
     function wrappedFunc(cx, argc, argv) {
       const args = parseFunctionArguments(argc, argv);
-      let result;
       try {
-        result = func.apply(null, args);
+        setFunctionResult(cx, func.apply(null, args));
       } catch (err) {
-        const tempPtr = stringToHeap(err.toString());
+        const tempPtr = stringToHeap(
+          err instanceof SQLite3Error ? err.message : err.toString(),
+        );
         sqlite3.result_error(cx, tempPtr, -1);
         _free(tempPtr);
-        return;
       }
-      setFunctionResult(cx, result);
     }
     if (this._functions.has(name)) {
       removeFunction(this._functions.get(name));
@@ -469,7 +480,11 @@ class Statement {
           v = sqlite3.column_double(this._ptr, i);
           break;
         case SQLITE_TEXT:
-          v = sqlite3.column_text(this._ptr, i);
+          v = UTF8ToString(
+            sqlite3.column_text(this._ptr, i),
+            sqlite3.column_bytes(this._ptr, i),
+            true,
+          );
           break;
         case SQLITE_BLOB:
           const p = sqlite3.column_blob(this._ptr, i);
@@ -524,12 +539,13 @@ class Statement {
     let ret;
     switch (typeof value) {
       case "string":
-        const tempPtr = stringToHeap(value);
+        const byteLength = lengthBytesUTF8(value);
+        const tempPtr = stringToHeap(value, byteLength);
         ret = sqlite3.bind_text(
           this._ptr,
           position,
           tempPtr,
-          -1,
+          byteLength,
           SQLITE_TRANSIENT,
         );
         _free(tempPtr);
@@ -546,7 +562,7 @@ class Statement {
         }
         break;
       case "bigint":
-        ret = sqlite3.bind_int64(this._ptr, position, value);
+        ret = sqlite3.bind_int64(this._ptr, position, checkedInt64(value));
         break;
       case "boolean":
         ret = sqlite3.bind_int(this._ptr, position, value ? 1 : 0);

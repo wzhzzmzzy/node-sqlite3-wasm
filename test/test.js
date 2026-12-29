@@ -179,6 +179,31 @@ describe("Query basic values", () => {
     assert.strictEqual(db.get("SELECT 'test' AS x").x, "test");
   });
 
+  it("binds the full UTF-8 text including NUL bytes", () => {
+    for (const text of ["a\0b", "\0é\0🌎\0", ""]) {
+      const row = db.get("SELECT ?1 AS x, hex(?1) AS h", text);
+      assert.strictEqual(
+        row.h,
+        Buffer.from(text).toString("hex").toUpperCase(),
+      );
+      assert.strictEqual(row.x, text);
+    }
+  });
+
+  it("reads NUL bytes in SQL text", () => {
+    const row = db.get("SELECT 'a' || char(0) || 'b' AS x");
+    assert.strictEqual(row.x, "a\0b");
+  });
+
+  it("checks the signed 64-bit range of bigint parameters", () => {
+    for (const x of [-(2n ** 63n), 2n ** 63n - 1n]) {
+      assert.strictEqual(db.get("SELECT ? AS x", x).x, x);
+    }
+    for (const x of [-(2n ** 63n) - 1n, 2n ** 63n, 2n ** 64n + 1n]) {
+      assert.throws(() => db.get("SELECT ?", x), { name: "SQLite3Error" });
+    }
+  });
+
   it("null", () => {
     assert.strictEqual(db.get("SELECT NULL AS x").x, null);
   });
@@ -613,6 +638,18 @@ describe("User-defined functions", () => {
 
   it("identity function - text", () => {
     assert.strictEqual(db.get("SELECT identity(?) AS r", "a").r, "a");
+  });
+
+  it("preserves NUL bytes in function arguments and results", () => {
+    const row = db.get("SELECT hex(identity('é' || char(0) || 'b')) AS h");
+    assert.strictEqual(row.h, "C3A90062");
+  });
+
+  it("checks the signed 64-bit range of bigint function results", () => {
+    db.function("overflow", () => 2n ** 63n);
+    assert.throws(() => db.get("SELECT overflow()"), { name: "SQLite3Error" });
+    const max = 2n ** 63n - 1n;
+    assert.strictEqual(db.get("SELECT identity(?) AS x", max).x, max);
   });
 
   it("return boolean", () => {
